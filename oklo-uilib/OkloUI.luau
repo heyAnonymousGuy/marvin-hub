@@ -10914,7 +10914,7 @@ end
 
 local function watermark(app: App, overlay: App, rawDt: number)
     local state = app.State
-    local want = state.WatermarkEnabled == true and app.Welcome == nil and app.Boot == nil
+    local want = state.WatermarkEnabled == true and app.Welcome == nil and app.Boot == nil and state.StreamHidden ~= true
     overlay.Mark = Motion.ease(state, overlay.Mark, if want then 1 else 0, app.Dt, 8)
     local alpha: number = math.clamp(overlay.Mark, 0, 1)
     if alpha < 0.01 then
@@ -11057,7 +11057,7 @@ end
 local function toast(app: App, overlay: App)
     local state = app.State
     local notice: App? = app.Notice
-    local live = notice ~= nil and os.clock() < notice.Expires and state.ToggleNotifications == true
+    local live = notice ~= nil and os.clock() < notice.Expires and state.ToggleNotifications == true and state.StreamHidden ~= true
     if live and notice and notice.Text ~= overlay.ToastText then
         if overlay.Toast < 0.05 then
             overlay.PrevText = ""
@@ -11175,6 +11175,16 @@ end
 
 function Overlay.draw(app: App, now: number)
     local overlay = stateOf(app)
+    if app.State.StreamHidden == true then
+        overlay.Mark = 0
+        overlay.Toast = 0
+        overlay.ToastText = ""
+        overlay.PrevText = ""
+        overlay.Swap = 1
+        overlay.Chips = {}
+        overlay.Gauge = {}
+        return
+    end
     local rawDt = if overlay.Last > 0 then now - overlay.Last else 1 / 60
     overlay.Last = now
     overlay.Frames = (overlay.Frames or 0) + 1
@@ -15096,6 +15106,9 @@ local function handleKeys(app: App, now: number)
     if blocked then
         return
     end
+    if state.StreamHidden == true then
+        return
+    end
     local menuKey = Keys.normalize(state.Keybind)
     if (menuKey == "" or menuKey == "None") and not state.Visible then
         menuKey = Keys.normalize(app:menuKey())
@@ -15691,7 +15704,7 @@ function Runner.start(app: App): () -> ()
                 return
             end
             local state = app.State
-            updateOpener(state.Visible ~= true and state.VisibilityAnim < 0.05 and not app.Boot and not app.Welcome and app.PreloadWait == nil)
+            updateOpener(state.Visible ~= true and state.VisibilityAnim < 0.05 and not app.Boot and not app.Welcome and app.PreloadWait == nil and state.StreamHidden ~= true)
             local ok, problem = pcall(Runner.step :: any, app, os.clock())
             if not ok then
                 if problem ~= app.LastProblem then

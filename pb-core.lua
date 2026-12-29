@@ -2174,23 +2174,49 @@ local FRONT_CONE = 0.34
 local LOOK_AHEAD = 0.45
 local JITTER = 0.15
 local SETTLE = 0.2
+local RISE = 0.012
+local OWN_TIMEOUT = 1.8
+local DUNK_TIMEOUT = 0.95
+local LAYUP_TIMEOUT = 0.55
+local SHOT_ACTIONS: { [string]: boolean } = {
+    Shooting = true, Dunking = true, Layup = true, ContactLayup = true, ClutchLayup = true, Gathering = true, MovingShot = true,
+}
+
+local PRESS = { Shoot = true, Input = "E" }
+local RELEASE = { Shoot = false }
 
 local random = Random.new()
 
 function AutoShoot.new(read: (string) -> any, autoGreen: any): any
-    return setmetatable({ Read = read, AutoGreen = autoGreen, AutoDunk = nil :: any, Defense = nil :: any, Contest = nil :: any, Last = -math.huge, Since = nil :: number?, GroundAt = nil :: number?, Jitter = 0 }, AutoShoot)
+    return setmetatable({ Read = read, AutoGreen = autoGreen, AutoDunk = nil :: any, Defense = nil :: any, Contest = nil :: any, Last = -math.huge, Since = nil :: number?, GroundAt = nil :: number?, StillAt = nil :: number?, Jitter = 0, Own = nil :: any }, AutoShoot)
 end
 
-local function target(root: any, range: number, attack: any?): (any?, number)
-    local near, closest = Court.rimDistance(root.Position)
-    if not near or not closest or (attack and closest ~= attack) then
+local function rimAhead(root: any, rim: any?, range: number): (any?, number)
+    if not rim or rim.Parent == nil then
         return nil, math.huge
     end
-    local rim, distance = Court.facingRim(root, 0.2, range)
-    if rim == closest then
+    local distance = Court.flat(rim.Position - root.Position).Magnitude
+    if distance > range then
+        return nil, math.huge
+    end
+    return rim, distance
+end
+
+local function target(root: any, range: number, mine: any, attack: any?): (any?, number)
+    local rim, distance = rimAhead(root, Court.goal(mine), range)
+    if rim then
         return rim, distance
     end
-    if near <= LAYUP_RANGE then
+    rim, distance = rimAhead(root, attack, range)
+    if rim then
+        return rim, distance
+    end
+    rim, distance = Court.facingRim(root, 0.2, range)
+    if rim then
+        return rim, distance
+    end
+    local near, closest = Court.rimDistance(root.Position)
+    if near and closest and near <= range and near <= LAYUP_RANGE then
         return closest, near
     end
     return nil, math.huge
@@ -2212,21 +2238,101 @@ local function blocker(root: any, rim: any, reach: number): boolean
             local motion = Court.Motion[index] or Court.flat(theirs.AssemblyLinearVelocity)
             local closing = math.max(-motion:Dot(away), 0)
             if distance - closing * LOOK_AHEAD <= reach then
-                local character = chars[index]
-                local action = character:GetAttribute("Action")
-                if distance < 3 or (type(action) == "string" and LIFTED[action]) then
+                if distance < 2.6 then
                     return true
                 end
+                local character = chars[index]
+                local action = character:GetAttribute("Action")
+                local lifted = type(action) == "string" and LIFTED[action] == true
                 local side = if ahead then away:Dot(ahead) else 1
-                local look = Court.flat(theirs.CFrame.LookVector)
-                local facing = if look.Magnitude > 0.1 then -look.Unit:Dot(away) else 1
-                if side > -0.2 and facing > 0 then
+                if side > 0.25 and (lifted or distance <= reach * 0.85) then
+                    return true
+                end
+                if lifted and distance <= reach * 0.7 then
                     return true
                 end
             end
         end
     end
     return false
+end
+
+function AutoShoot.releaseOwn(self: any)
+    local own = self.Own
+    if not own then
+        return
+    end
+    self.Own = nil
+    if own.Released then
+        return
+    end
+    own.Released = true
+    local remote = Court.input("Shoot")
+    if remote and own.Sent then
+        Court.send(remote, RELEASE)
+    end
+    self.Last = os.clock()
+end
+
+function AutoShoot.cancel(self: any)
+    self.Since = nil
+    self.GroundAt = nil
+    self.StillAt = nil
+    if self.Own then
+        self:releaseOwn()
+    end
+end
+
+function AutoShoot.pressOwn(self: any, now: number): boolean
+    local remote = Court.input("Shoot")
+    if not remote then
+        return false
+    end
+    if not Court.send(remote, PRESS) then
+        return false
+    end
+    self.Own = { At = now, Low = nil :: number?, Sent = true, Released = false }
+    self.Last = now
+    return true
+end
+
+function AutoShoot.ownStep(self: any, now: number, character: any, action: any): boolean
+    local own = self.Own
+    if not own then
+        return false
+    end
+    local read = self.Read
+    if read("AutoShoot") ~= true or read("AutoGreen") == true or not character then
+        self:releaseOwn()
+        return true
+    end
+    local offset: any = character:GetAttribute("meterOffset")
+    if typeof(offset) == "Vector2" then
+        local value: number = offset.Y
+        if own.Low == nil or value < own.Low then
+            own.Low = value
+        end
+        if value - own.Low > RISE then
+            self:releaseOwn()
+            return true
+        end
+    end
+    local elapsed = now - own.At
+    local limit = OWN_TIMEOUT
+    if action == "Dunking" then
+        limit = DUNK_TIMEOUT
+    elseif action == "Layup" or action == "ContactLayup" or action == "ClutchLayup" then
+        limit = LAYUP_TIMEOUT
+    end
+    if elapsed >= limit then
+        self:releaseOwn()
+        return true
+    end
+    if elapsed > 0.3 and not Court.HasBall and not SHOT_ACTIONS[action] then
+        self:releaseOwn()
+        return true
+    end
+    return true
 end
 
 local function grounded(mine: any, root: any): boolean
@@ -2239,8 +2345,14 @@ end
 
 function AutoShoot.step(self: any, now: number)
     local read = self.Read
-    if read("AutoShoot") ~= true or read("AutoGreen") ~= true then
+    if self.Own then
+        self:ownStep(now, Court.Mine, if Court.Mine then Court.Action else nil)
+        return
+    end
+    if read("AutoShoot") ~= true then
         self.Since = nil
+        self.GroundAt = nil
+        self.StillAt = nil
         return
     end
     local mine, root = Court.Mine, Court.Root
@@ -2282,7 +2394,8 @@ function AutoShoot.step(self: any, now: number)
         return
     end
     local defense = self.Defense
-    local rim, distance = target(root, read("ShootRange") or 24, if defense then defense:attackRim() else nil)
+    local range = read("ShootRange") or 24
+    local rim, distance = target(root, range, mine, if defense then defense:attackRim() else nil)
     if not rim then
         return
     end
@@ -2290,7 +2403,7 @@ function AutoShoot.step(self: any, now: number)
     if dunk and read("AutoDunk") == true and dunk:claims(distance) then
         return
     end
-    if distance < (read("MinShot") or 0) or distance > math.min(read("ShootRange") or 24, read("MaxShot") or 120) then
+    if distance < (read("MinShot") or 0) or distance > math.min(range, read("MaxShot") or 120) then
         return
     end
     if distance <= LAYUP_RANGE then
@@ -2307,10 +2420,16 @@ function AutoShoot.step(self: any, now: number)
         return
     end
     local contest = self.Contest
-    if contest and contest:estimate(root, LOOK_AHEAD) * (1 - ignore) > (tonumber(read("MaxContest")) or 35) / 100 then
+    if contest and contest:estimate(root, LOOK_AHEAD) * (1 - ignore) > (tonumber(read("MaxContest")) or 60) / 100 then
         return
     end
-    if self.AutoGreen:begin(false) then
+    if read("AutoGreen") == true then
+        if self.AutoGreen:begin(false) then
+            self.Last = now
+        else
+            self.Last = now - COOLDOWN + RETRY
+        end
+    elseif self:pressOwn(now) then
         self.Last = now
     else
         self.Last = now - COOLDOWN + RETRY
@@ -2430,12 +2549,31 @@ modules["changelog"] = function(...)
 
 local Changelog = {}
 
-Changelog.VERSION = "1.3.0"
-Changelog.DATE = "December 26, 2026"
+Changelog.VERSION = "1.4.0"
+Changelog.DATE = "December 28, 2026"
 
 type Group = { Mode: string, Added: { string }?, Changed: { string }?, Removed: { string }?, Fixed: { string }? }
 
 Changelog.GROUPS = {
+    {
+        Mode = "Marvin Hub 1.4",
+        Added = {
+            "Auto Shoot works with Auto Green off, presses shoot and lets go when the meter rises into the green",
+            "Stream Hider hides the menu, ESP, rings, contest labels and glow, highlights, watermark and notices from stream viewers",
+            "Auto Hide When Unfocused hides the script when you alt tab",
+            "Safe Mode keeps the namecall hook off and swallows game kicks aimed at you",
+        },
+        Changed = {
+            "Auto Shoot default Max Contest raised from 35 to 60",
+            "Oklo UI look and layout unchanged, 838x562 sidebar 200 Default theme",
+            "Auto Green hook only runs when Safe Mode is off",
+        },
+        Fixed = {
+            "Auto Shoot no longer requires Auto Green to fire",
+            "Safe Mode now actually controls whether the hook is used",
+            "ESP label strings cleaned up",
+        },
+    },
     {
         Mode = "Marvin Hub 1.3",
         Added = {
@@ -2850,7 +2988,7 @@ Config.DEFAULTS = {
     PerfectChance = 100,
     OpenOnly = false,
     OpenRange = 6,
-    MaxContest = 35,
+    MaxContest = 60,
     MinShot = 0,
     MaxShot = 120,
     AutoShoot = false,
@@ -2951,6 +3089,8 @@ Config.DEFAULTS = {
     AntiAnkle = false,
     AutoSpot = false,
     AutoQueue = false,
+    StreamHider = false,
+    StreamAuto = false,
 } :: { [string]: any }
 
 Config.CHOICES = {
@@ -3088,6 +3228,15 @@ end
 function Contest.step(self: any, now: number, dt: number)
     local read = self.Read
     local mine, root = Court.Mine, Court.Root
+    if Env.get("PBStreamHidden") == true then
+        if root and read("AutoShoot") == true then
+            self:estimate(root)
+        end
+        self.Shown = false
+        self.Glow = 0
+        self:clear()
+        return
+    end
     local contestOn = read("OpenShot") == true
     if not mine or not root or not contestOn then
         if root and read("AutoShoot") == true then
@@ -5864,9 +6013,9 @@ local function label(labels: { [any]: Map }, character: any, holder: boolean): s
     if entry.Text and entry.Role == role and entry.Holder == holder and entry.Name == character.Name then
         return entry.Text
     end
-    local text = if role then string.format("%s  ·  %s", character.Name, tostring(role)) else character.Name
+    local text = if role then string.format("%s  |  %s", character.Name, tostring(role)) else character.Name
     if holder then
-        text = "● " .. text
+        text = "> " .. text
     end
     entry.Text = text
     entry.Role = role
@@ -6898,11 +7047,18 @@ function Hook.install(): (any?, string?)
         Claim = Hook,
     }
     local old: any = clean
+    local Players = game:GetService("Players")
     local function body(self: any, ...: any): ...any
-        if not state.Off and getMethod and getMethod() == "FireServer" then
-            local ok, hold = pcall(state.Watch, state, self, ...)
-            if ok and hold == true then
+        if not state.Off and getMethod then
+            local method = getMethod()
+            if method == "Kick" and self == Players.LocalPlayer and not (ours and ours()) then
                 return
+            end
+            if method == "FireServer" then
+                local ok, hold = pcall(state.Watch, state, self, ...)
+                if ok and hold == true then
+                    return
+                end
             end
         end
         return (old or clean)(self, ...)
@@ -7011,6 +7167,7 @@ local function bindWrap(owner: any, light: boolean?): boolean
 end
 
 function Hook.bind(owner: any, allowHook: boolean?, light: boolean?): (boolean, string?)
+    stopped = false
     local done, wrappedOk = pcall(bindWrap, owner, light)
     if done and wrappedOk then
         return true, "wrap"
@@ -7305,10 +7462,12 @@ function Interface.build(ui: any, actions: { [string]: any }?)
                             Title = "Compatibility Fix",
                             Lines = {
                                 "Auto Green normally hooks into the game to let go",
-                                "at the perfect time. Some executors cant do that.",
+                                "at the perfect time. Some executors cant do that,",
+                                "and some games kick players they catch hooking.",
                                 "",
-                                "This turns the hook off. It only presses and",
-                                "releases the shoot key, so it works on any executor.",
+                                "This keeps the namecall hook off. Auto Green only",
+                                "presses and releases the shoot key, so it works",
+                                "on any executor and survives kick checks.",
                                 "",
                                 "Turn it on if Auto Green errors or does nothing.",
                                 "Your shots might be a tiny bit less perfect.",
@@ -7346,7 +7505,7 @@ function Interface.build(ui: any, actions: { [string]: any }?)
             },
             {
                 Title = "Auto Shoot",
-                Text = "Takes the shot when you are open and in range",
+                Text = "Takes the shot when you are open and in range, Auto Green on or off",
                 Flag = "AutoShoot",
                 Default = defaults.AutoShoot,
                 Controls = { slider("Shoot Range", "ShootRange", 8, 45, 1, studs) },
@@ -7375,7 +7534,7 @@ function Interface.build(ui: any, actions: { [string]: any }?)
                             Width = 360,
                         },
                     },
-                    note("the defender check uses contest range from the shot contest card"),
+                    note("works with auto green on or off, with auto green off it lets go when the meter rises into the green, the defender check uses contest range from the shot contest card"),
                 },
             },
             {
@@ -7659,6 +7818,17 @@ function Interface.build(ui: any, actions: { [string]: any }?)
                     slider("Text Size", "EspTextSize", 9, 22, 1, number),
                 },
             },
+            {
+                Title = "Stream Hider",
+                Text = "Hides the menu, ESP, rings, contest labels, highlights, watermark and notices from stream viewers and screen capture",
+                Flag = "StreamHider",
+                Default = defaults.StreamHider,
+                Keywords = "stream hider hide obs overlay viewers capture privacy secret discreet panic",
+                Controls = {
+                    toggle("Auto Hide When Unfocused", "StreamAuto"),
+                    note("while hidden the script draws nothing and keeps every gameplay feature running, bind a key to stream hider so u can turn it off while hidden, the menu key stays blocked until then, auto hide when unfocused also hides when u alt tab, this hides everything the script draws inside the game, a display capture of the whole screen can only be excluded from obs itself"),
+                },
+            },
         },
     })
     visual:palette({
@@ -7704,6 +7874,24 @@ function Interface.build(ui: any, actions: { [string]: any }?)
                 Text = "what it does for auto shoot",
                 Keywords = "ignore contest open defender auto shoot anti contest",
                 Controls = { note("its how much auto shoot and the open checks ignore defenders, the game still rates the shot by its own contest so its not an anti contest") },
+            },
+            {
+                Title = "Stream Hider",
+                Text = "hides the script from stream viewers and screen capture",
+                Keywords = "stream hider obs overlay viewers capture privacy hide menu esp panic key",
+                Controls = { note("turn on stream hider on the visuals page or press its bound key, it hides the menu, ESP, rings, contest labels and glow, highlights, watermark and notices and keeps auto shoot, auto green and every other feature running, bind a key to stream hider in keybinds so u can turn it back off while hidden, the normal menu key stays blocked while hidden, auto hide when unfocused also hides the moment u alt tab") },
+            },
+            {
+                Title = "Auto Shoot",
+                Text = "works with auto green on or off",
+                Keywords = "auto shoot shoot without auto green meter release green window",
+                Controls = { note("auto shoot takes shots on its own when u have the ball, are in range and open, with auto green on it hands the shot to auto green, with auto green off it presses shoot and lets go when the meter rises into the green so it works on executors where auto green is off") },
+            },
+            {
+                Title = "Compatibility Fix",
+                Text = "turns the namecall hook off",
+                Keywords = "compatibility fix safe mode hook kick anti cheat executor",
+                Controls = { note("compatibility fix on the shoot page keeps the namecall hook off and uses the safe input wrap instead, if the hook was on it gets removed right away, the hook also swallows game kicks aimed at u while it is active, turn compatibility fix on if auto green errors, does nothing or the game kicks u") },
             },
             {
                 Title = "Combos",
@@ -7783,6 +7971,7 @@ local Defense: typeof(require("./defense")) = import("defense")
 local Esp: typeof(require("./esp")) = import("esp")
 local Extras: typeof(require("./extras")) = import("extras")
 local Glide: typeof(require("./glide")) = import("glide")
+local Hook: typeof(require("./hook")) = import("hook")
 local Interface: typeof(require("./interface")) = import("interface")
 local Moves: typeof(require("./moves")) = import("moves")
 local Player: typeof(require("./player")) = import("player")
@@ -7889,8 +8078,12 @@ return function(OkloUI: any, reload: () -> (), Loader: any): Map?
         return value
     end
 
+    local focused = true
+    local wasHidden = false
+    local hiddenNow = false
+
     local function notify(text: string)
-        if running and ui then
+        if running and ui and Env.get("PBStreamHidden") ~= true then
             pcall(ui.Window.announce, ui.Window, text)
         end
     end
@@ -8095,6 +8288,60 @@ return function(OkloUI: any, reload: () -> (), Loader: any): Map?
             pcall(sanitize)
         end
         pcall(Court.refresh, now)
+        local hidden = read("StreamHider") == true or (read("StreamAuto") == true and not focused)
+        Env.set("PBStreamHidden", hidden)
+        if hidden and not wasHidden then
+            hiddenNow = true
+            ui.Window.State.StreamHidden = true
+            pcall(ui.setVisible, ui, false)
+            ui.Window.State.VisibilityAnim = 0
+            ui.Window.State.IntroAlpha = 0
+            ui.Window.State.NavReveal = 0
+            ui.Window.State.TabReveal = 0
+            ui.Window.Springs.open = { x = 0, v = 0 }
+            ui.Window.HiddenStart = nil
+            ui.Window.Notice = nil
+            pcall(function() ui.Window.closePopup(ui.Window) end)
+            pcall(function() ui.Window.closeSettings(ui.Window) end)
+            ui.Window.Popup.Open = false
+            ui.Window.Popup.Alpha = 0
+            ui.Window.Popup.Name = "None"
+            ui.Window.OpenDropdown = nil
+            ui.Window.Focus = nil
+            ui.Window.Welcome = nil
+            for _, panel in pairs(ui.Window.Panels or {}) do
+                if type(panel) == "table" then panel.Open = false end
+            end
+            local overlay = ui.Window.OverlayState
+            if type(overlay) == "table" then
+                overlay.Mark = 0
+                overlay.Toast = 0
+                overlay.ToastText = ""
+                overlay.PrevText = ""
+                overlay.Swap = 1
+                overlay.Chips = {}
+                overlay.Gauge = {}
+            end
+            pcall(rings.clear, rings)
+            pcall(contest.clear, contest)
+            pcall(autoShoot.cancel, autoShoot)
+        end
+        if not hidden and wasHidden then
+            hiddenNow = false
+            ui.Window.State.StreamHidden = false
+            ui.Window.Visible = false
+        end
+        wasHidden = hidden
+        local safe = read("SafeMode") == true
+        if safe and autoGreen.HookMode == "hook" then
+            pcall(Hook.remove)
+            autoGreen.HookBound = false
+            autoGreen.HookMode = nil
+            autoGreen.HookFailed = nil
+            autoGreen.TriedHook = false
+            autoGreen.WatchHook = nil
+            autoGreen.Hooked = false
+        end
         if not autoGreen.HookBound and not autoGreen.Binding and now >= hookAt then
             local wanted = false
             for _, flag in COPY_FLAGS do
@@ -8103,7 +8350,7 @@ return function(OkloUI: any, reload: () -> (), Loader: any): Map?
                     break
                 end
             end
-            local allowHook = false
+            local allowHook = not safe
             if wanted and (not autoGreen.Hooked or (allowHook and not autoGreen.TriedHook)) then
                 task.spawn(autoGreen.hook, autoGreen, allowHook)
             end
@@ -8120,6 +8367,13 @@ return function(OkloUI: any, reload: () -> (), Loader: any): Map?
         if watch or walkLog.On then
             pcall(walkLine, mine, now)
         end
+    end))
+    local userInput: any = game:GetService("UserInputService")
+    table.insert(connections, userInput.WindowFocusReleased:Connect(function()
+        focused = false
+    end))
+    table.insert(connections, userInput.WindowFocused:Connect(function()
+        focused = true
     end))
     local function beforePhysics(first: any, second: any)
         if not running then
@@ -8157,6 +8411,9 @@ return function(OkloUI: any, reload: () -> (), Loader: any): Map?
     end)
     ui:onFrame(function(frame: Map)
         if not running then
+            return
+        end
+        if Env.get("PBStreamHidden") == true then
             return
         end
         local canvas = frame.Canvas
